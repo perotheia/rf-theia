@@ -51,6 +51,10 @@ mcp = FastMCP(
 #   RF_THEIA_WORKSPACE — the consuming workspace root (holds the .venv robot
 #                        runs from). Falls back to cwd.
 _PKG_DIR = Path(__file__).resolve().parent.parent          # rf_theia/
+# The dir CONTAINING the rf_theia package — put on PYTHONPATH / sys.path so
+# robot + list_keywords can `import rf_theia.*` (the harness lives here whether
+# it's a source checkout `rf-theia/` or the installed `testing/` layout).
+_TESTING_DIR = _PKG_DIR.parent
 _WORKSPACE_DIR = Path(
     os.environ.get("RF_THEIA_WORKSPACE") or os.getcwd()
 ).resolve()

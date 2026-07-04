@@ -70,6 +70,28 @@ from .adapters.hybrid_automata import HybridAutomata
 logger = logging.getLogger("rf_theia")
 
 
+def _coerce(fields: dict) -> dict:
+    """Robot passes every keyword arg as a STRING (n=5 → '5'), but the probe
+    codec packs typed protobuf fields — so coerce each value to the scalar it
+    looks like (int, float, bool), leaving real strings alone. Mirrors what
+    `theia cast`'s json.loads gives for free from a --data payload."""
+    def _one(v):
+        if not isinstance(v, str):
+            return v
+        low = v.strip().lower()
+        if low in ("true", "false"):
+            return low == "true"
+        try:
+            return int(v, 0)              # decimal or 0x-hex
+        except ValueError:
+            pass
+        try:
+            return float(v)
+        except ValueError:
+            return v
+    return {k: _one(v) for k, v in fields.items()}
+
+
 # Registry of available flows. New flows added here become callable
 # via `Start State Machine <Name>` without touching keyword wiring.
 FLOW_REGISTRY: dict[str, type] = {
@@ -114,6 +136,13 @@ class TheiaTestLibrary:
         # on first Assert call.
         self._trace_feed: Any = None
         self._trace_watcher: Optional[TraceWatcher] = None
+        # Live-probe surface (`Probe Node` / `Cast` / `Call`): a scratch
+        # sender probe + a cache of {handle -> (ctx, node_name)} so a test
+        # can bind a live node from the workspace .art and cast/call it —
+        # the exact artheia.probe path `theia cast`/`call` use.
+        self._probe: Any = None
+        self._probe_ctx: Any = None
+        self._probes: dict[str, tuple] = {}
         self._evaluator: Optional[ExprEvaluator] = None
         # Pair-3 — supervision tree + restart observer. Tree loaded by
         # `Load Supervision`; observer subscribes to bus on Load Rig
@@ -764,6 +793,80 @@ class TheiaTestLibrary:
         observable check.
         """
         return self.component_call(instance, method, **kwargs)
+
+    # ──────────────────────────────────────────────────────────────────
+    # Live-probe keywords: bind ANY live node from the workspace .art and
+    # cast/call it over TIPC — the artheia.probe surface, the same one
+    # `theia cast`/`call` use. This is the "never test over raw TIPC —
+    # always via the probe" path for a node that has no bespoke component.
+    # ──────────────────────────────────────────────────────────────────
+
+    def _ensure_probe(self):
+        """Lazily create the scratch sender probe + resolve the workspace
+        proto dir. Returns (workspace_path, proto_dir)."""
+        import os
+        from pathlib import Path
+        ws = Path(os.environ.get("RF_THEIA_WORKSPACE") or os.getcwd()).resolve()
+        return ws, ws / "proto"
+
+    @keyword("Probe Node")
+    def probe_node(self, node: str) -> str:
+        """Bind a live node by NAME (resolved from the workspace .art) and
+        return a handle for `Cast` / `Call`.
+
+        Finds the .art under ``system/`` that DEFINES the node (carries its
+        TIPC address), builds an :class:`ArtheiaContext`, and starts a
+        scratch external sender probe — exactly what ``theia cast``/``call``
+        do. The returned handle is just the node name; state is kept on the
+        library so the probe is reused across casts/calls.
+        """
+        import os
+        from artheia.gen_server.probe import ArtheiaContext
+        ws, proto_dir = self._ensure_probe()
+        # Find an .art that resolves <node>: system.art first (inline nodes),
+        # then every component.art / package.art under system/.
+        candidates = [ws / "system" / "system.art"]
+        candidates += sorted(ws.glob("system/**/component.art"))
+        candidates += sorted(ws.glob("system/**/package.art"))
+        ctx = None
+        for art in candidates:
+            if not art.exists():
+                continue
+            try:
+                c = ArtheiaContext(str(art), proto_root=str(proto_dir))
+                c.ref(node)                    # raises if this .art lacks <node>
+                ctx = c
+                break
+            except Exception:                  # noqa: BLE001
+                continue
+        if ctx is None:
+            raise AssertionError(
+                f"Probe Node: no .art under {ws}/system defines node '{node}'")
+        if self._probe is None:
+            self._probe_ctx = ctx
+            self._probe = ctx.probe_external(
+                0x800100FE, (os.getpid() & 0x3FFF) + 0x100,
+                name="rf_theia_probe").start()
+        self._probes[node] = (ctx, node)
+        return node
+
+    @keyword("Cast")
+    def cast(self, handle: str, msg: str, **fields: Any) -> None:
+        """Fire-and-forget a message to a probed node (drives handle_cast).
+        `handle` is what `Probe Node` returned; fields are the message's
+        `.art` fields (Robot passes strings; the codec coerces)."""
+        ctx, node = self._probes[handle]
+        self._probe.cast(ctx.ref(node), msg, **_coerce(fields))
+
+    @keyword("Call")
+    def call(self, handle: str, op: str, timeout: str = "2s", **fields: Any) -> Any:
+        """Request/reply to a probed node (drives handle_call) — returns the
+        reply as a dict. `timeout` accepts a Robot time string (e.g. 2s)."""
+        from robot.utils import timestr_to_secs
+        ctx, node = self._probes[handle]
+        return self._probe.call(
+            ctx.ref(node), op, timeout=timestr_to_secs(timeout),
+            **_coerce(fields))
 
     # ──────────────────────────────────────────────────────────────────
     # Pair-5 keywords: topology graph.

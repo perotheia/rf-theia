@@ -13,7 +13,6 @@ from .partition import Action, Partition
 from .signals import EventStore, SignalRecord, SignalStore
 from .stimuli import (
     ConstantStimulus,
-    RampStimulus,
     ReplayStimulus,
     SineStimulus,
     StepStimulus,
@@ -29,7 +28,6 @@ __all__ = [
     "Guard",
     "Partition",
     "PartitionEvent",
-    "RampStimulus",
     "ReplayStimulus",
     "SignalRecord",
     "SignalStore",

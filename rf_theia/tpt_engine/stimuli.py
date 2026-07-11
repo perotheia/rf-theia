@@ -40,35 +40,6 @@ class ConstantStimulus(StimulusThread):
         self.signal_store.set(self.signal_name, self.value)
 
 
-class RampStimulus(StimulusThread):
-    """Ramp a signal from start to end over duration seconds."""
-
-    def __init__(
-        self,
-        signal_store: SignalStore,
-        signal_name: str,
-        start: float,
-        end: float,
-        duration: float,
-        steps: int = 100,
-    ) -> None:
-        super().__init__(signal_store, signal_name)
-        self.start_val = start
-        self.end_val = end
-        self.duration = duration
-        self.steps = steps
-
-    def run(self) -> None:
-        dt = self.duration / self.steps
-        for i in range(self.steps + 1):
-            if self.stopped:
-                return
-            t = i / self.steps
-            val = self.start_val + (self.end_val - self.start_val) * t
-            self.signal_store.set(self.signal_name, val)
-            time.sleep(dt)
-
-
 class StepStimulus(StimulusThread):
     """Step function: initial value, then target value after delay."""
 

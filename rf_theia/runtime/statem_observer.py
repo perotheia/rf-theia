@@ -38,7 +38,7 @@ if str(_ARTHEIA) not in sys.path:
 
 # The log .art the observer resolves the collector + Subscribe service_id from,
 # and the proto root for decode. Stable artheia outputs, not the toolchain.
-_LOG_ART = _WS / "services" / "log" / "system" / "log" / "component.art"
+_LOG_ART = _WS / "system" / "services" / "log" / "component.art"
 _PROTO = _WS / "platform" / "proto"
 
 # TraceKind ordinal for STATEM (platform_runtime.TraceKind / the .art enum).

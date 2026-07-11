@@ -22,11 +22,7 @@ quarantined runtime/probe_adapter + runtime/statem_observer. artheia.model /
 """
 from __future__ import annotations
 
-import os
-import re
-import signal
 import socket
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -42,7 +38,6 @@ from rf_theia.runtime.event_bus import EventBus              # noqa: E402
 from rf_theia.runtime.statem_observer import StatemObserver  # noqa: E402
 from rf_theia.runtime.probe_adapter import ProbeAdapter      # noqa: E402
 
-CENTRAL_DIR = _WS / "install" / "central"
 TK_STATEM = 5
 
 
@@ -69,23 +64,20 @@ class HybridAutomata:
                 as the cast SOURCE, e.g. "MyFsmTester" / "SmTester".
       art     — the FC `.art` (canonical system/ path) carrying gate + tester +
                 the event messages.
-      ready   — OPTIONAL supervisor-log substring (a node's on_enter line) used
-                only as an extra readiness signal / diagnostic. The PRIMARY
-                ready-check is transport-based: poll the gate's TIPC binding
-                (uniform across FCs — a node's log may go to its own file sink,
-                not the supervisor stdout, so a log grep isn't reliable).
+    ATTACH model: the adapter drives an FC on a RUNNING rig — it never owns
+    the supervisor. Start the rig first (`theia start`; one rig per host
+    serves every tester — see docs/runtime.md §10). The pre-2026-07 version
+    staged + spawned its own supervisor via the retired apps/stage_local.sh;
+    that path died with the demo/ retirement and was removed.
     """
 
     def __init__(self, *, node: str, gate: str, tester: str,
-                 art: str | Path, ready: str = "") -> None:
+                 art: str | Path) -> None:
         self.node = node
         self.gate = gate
         self.tester = tester
         self.art = str(_WS / art) if not str(art).startswith("/") else str(art)
-        self.ready = ready
         self._bus = EventBus()
-        self._sup: Optional[subprocess.Popen] = None
-        self._sup_log: Optional[Path] = None
         self._obs: Optional[StatemObserver] = None
         self._probe: Optional[ProbeAdapter] = None
         self._wait_anchor = 0.0
@@ -94,37 +86,22 @@ class HybridAutomata:
     # ----- lifecycle --------------------------------------------------
 
     def start(self, timeout: float = 12.0) -> None:
-        """Stage install/central, launch the supervisor (THEIA_TRACE=1 so the
-        FSM tracer emits), enable STATEM trace on the node, then attach the
-        observer + probe. After this the FSM is at its initial state +
-        observable."""
+        """Attach to the running rig: verify the supervisor + the FC's gate
+        are up (TIPC), enable STATEM trace on the node, then attach the
+        observer + probe. After this the FSM is observable + drivable."""
         try:
             socket.socket(socket.AF_TIPC, socket.SOCK_SEQPACKET).close()
         except OSError as e:
             raise AssertionError(f"AF_TIPC unavailable ({e}); modprobe tipc")
 
-        env = os.environ.copy()
-        env.pop("PYTHONPATH", None)
-        r = subprocess.run(["bash", "apps/stage_local.sh"], cwd=str(_WS),
-                           env=env, capture_output=True, text=True)
-        if r.returncode != 0:
+        # pg/trace/probe all need the supervisor — same doctrine as pg_join:
+        # one live rig per host serves every tester. Fail with the fix.
+        if not self._tipc_connectable(0x80020001, 0, total_timeout_ms=1500):
             raise AssertionError(
-                f"stage_local.sh failed:\n{r.stdout}\n{r.stderr}")
+                "no supervisor bound at TIPC 0x80020001:0 — the statem stack "
+                "ATTACHES to a running rig; `theia start` one first")
 
-        self._sup_log = Path(f"/tmp/rf_statem_{self.node}_{os.getpid()}.log")
-        senv = dict(env, THEIA_TRACE="1", THEIA_LOG_LEVEL="info",
-                    THEIA_SUPERVISOR_MANIFEST="executor.json",
-                    THEIA_INSTALL_DIR=str(CENTRAL_DIR / "current"),
-                    THEIA_SUPERVISOR_INSTANCE="0")
-        self._sup = subprocess.Popen(
-            ["./supervisor"], cwd=str(CENTRAL_DIR),
-            stdout=open(self._sup_log, "w"), stderr=subprocess.STDOUT,
-            env=senv, preexec_fn=os.setsid)
-        # Primary readiness: the gate's TIPC binding is up (uniform across FCs;
-        # a node's on_enter log may route to its own file, not here). Resolve
-        # the gate address from the .art, then poll a probe connect.
         self._wait_gate_bound(timeout)
-
         self._enable_statem_trace(timeout=4.0)
 
         self._obs = StatemObserver(self._bus, node=self.node).start(timeout=4.0)
@@ -133,20 +110,11 @@ class HybridAutomata:
         time.sleep(0.5)   # let the observer settle its subscribe
 
     def stop(self) -> None:
+        """Detach probe + observer. The rig is NOT ours to stop."""
         if self._probe is not None:
             self._probe.stop(); self._probe = None
         if self._obs is not None:
             self._obs.stop(); self._obs = None
-        if self._sup is not None and self._sup.poll() is None:
-            try:
-                os.killpg(os.getpgid(self._sup.pid), signal.SIGTERM)
-                self._sup.wait(timeout=6)
-            except (ProcessLookupError, subprocess.TimeoutExpired):
-                try:
-                    os.killpg(os.getpgid(self._sup.pid), signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-        self._sup = None
 
     # ----- drive / observe / assert -----------------------------------
 
@@ -170,7 +138,7 @@ class HybridAutomata:
         if ev is None:
             raise AssertionError(
                 f"{self.node} did not enter {state!r} within {within} "
-                f"(see {self._sup_log})")
+                f"(is STATEM trace on? is the rig's log FC up?)")
         self._last = ev.payload
         return ev.payload
 
@@ -201,10 +169,6 @@ class HybridAutomata:
         deadline = time.time() + timeout
         last_err = ""
         while time.time() < deadline:
-            if self._sup and self._sup.poll() is not None:
-                raise AssertionError(
-                    f"supervisor exited before {self.gate} bound:\n"
-                    f"{self._sup_log.read_text() if self._sup_log else ''}")
             c = TipcClient(g.tipc_type, g.tipc_instance)
             try:
                 if c.connect(total_timeout_ms=300):
@@ -220,7 +184,23 @@ class HybridAutomata:
             time.sleep(0.2)
         raise AssertionError(
             f"gate {self.gate} (0x{g.tipc_type:08x}) not bound within "
-            f"{timeout}s — {self.node} FC didn't come up. {last_err}")
+            f"{timeout}s — is the {self.node} FC part of the running rig? "
+            f"{last_err}")
+
+    @staticmethod
+    def _tipc_connectable(tipc_type: int, instance: int,
+                          total_timeout_ms: int = 1000) -> bool:
+        from artheia.gen_server.probe.transport import TipcClient
+        c = TipcClient(tipc_type, instance)
+        try:
+            return bool(c.connect(total_timeout_ms=total_timeout_ms))
+        except Exception:  # noqa: BLE001
+            return False
+        finally:
+            try:
+                c.close()
+            except Exception:
+                pass
 
     def _enable_statem_trace(self, timeout: float) -> None:
         from tdb_client import SupervisorClient
@@ -233,35 +213,4 @@ class HybridAutomata:
                 sup.probe.stop()
             except Exception:
                 pass
-        line = self._grep(
-            self._sup_log,
-            re.compile(rf"trace config ENABLE kind {TK_STATEM} for {self.node}"),
-            timeout)
-        if line is None:
-            raise AssertionError(
-                f"supervisor never logged STATEM trace enable for {self.node} "
-                f"(see {self._sup_log})")
-
-    def _wait_log(self, path: Path, needle: str, timeout: float,
-                  what: str) -> None:
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if path.exists() and needle in path.read_text():
-                return
-            if self._sup and self._sup.poll() is not None:
-                raise AssertionError(
-                    f"supervisor exited before {what}:\n{path.read_text()}")
-            time.sleep(0.1)
-        raise AssertionError(
-            f"timed out waiting for {what}:\n"
-            f"{path.read_text() if path.exists() else '(no log)'}")
-
-    def _grep(self, path: Optional[Path], pat: "re.Pattern", timeout: float):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            if path and path.exists():
-                m = pat.search(path.read_text())
-                if m:
-                    return m.group(0)
-            time.sleep(0.1)
-        return None
+        del timeout   # ack-confirmed: configure_trace round-trips the call

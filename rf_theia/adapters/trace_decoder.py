@@ -300,16 +300,3 @@ class TraceDecodeError(RuntimeError):
     """Raised by TraceDecoder when no plugin can decode the record."""
 
 
-_SINGLETON: Optional[TraceDecoder] = None
-
-
-def open_default() -> TraceDecoder:
-    """Return a cached TraceDecoder loading all discovered plugins.
-
-    Convenient for test fixtures and Robot keywords that don't need
-    a custom path. Idempotent — the first call constructs, the rest
-    return the same instance."""
-    global _SINGLETON
-    if _SINGLETON is None:
-        _SINGLETON = TraceDecoder()
-    return _SINGLETON

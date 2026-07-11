@@ -33,7 +33,6 @@ from robot.api.deco import keyword, library
 from .tpt_engine import (
     EventStore,
     Partition,
-    RampStimulus,
     SignalStore,
     TimeEngine,
     event_guard,
@@ -140,9 +139,6 @@ class TheiaTestLibrary:
         # sender probe + a cache of {handle -> (ctx, node_name)} so a test
         # can bind a live node from the workspace .art and cast/call it —
         # the exact artheia.probe path `theia cast`/`call` use.
-        self._probe: Any = None
-        self._probe_ctx: Any = None
-        self._probes: dict[str, tuple] = {}
         self._evaluator: Optional[ExprEvaluator] = None
         # Pair-3 — supervision tree + restart observer. Tree loaded by
         # `Load Supervision`; observer subscribes to bus on Load Rig
@@ -296,12 +292,6 @@ class TheiaTestLibrary:
         logger.info("Start State Machine: %s started with params=%r",
                     flow_name, params)
 
-    @keyword("Stop State Machine")
-    def stop_state_machine(self, flow_name: str) -> None:
-        self._require_runtime()
-        assert self._flow_engine is not None
-        self._flow_engine.stop(flow_name)
-
     @keyword("Emit Event")
     def emit_event(self, event_name: str, **payload: Any) -> None:
         """Publish an event onto the runtime bus.
@@ -384,11 +374,11 @@ class TheiaTestLibrary:
 
     @keyword("Start Statem Stack")
     def start_statem_stack(self, node: str, gate: str, tester: str,
-                           art: str, ready: str = "",
-                           within: str = "12s") -> None:
-        """Stage + run the central supervisor (THEIA_TRACE=1), enable STATEM
-        trace on ``node``, and attach the event-injecting probe + the trace
-        observer for one gen_statem FC.
+                           art: str, within: str = "12s") -> None:
+        """ATTACH to the running rig (`theia start` one first — the statem
+        stack never owns the supervisor), enable STATEM trace on ``node``,
+        and attach the event-injecting probe + the trace observer for one
+        gen_statem FC.
 
         Example::
 
@@ -396,11 +386,11 @@ class TheiaTestLibrary:
             ...    tester=MyFsmTester    art=system/app/package.art
 
         ``art`` is the FC's .art (canonical system/ path); ``tester`` a sender
-        node in it the probe binds as the cast source. Readiness is checked by
-        polling the gate's TIPC binding (uniform across FCs); ``ready`` is an
-        optional supervisor-log substring for extra diagnostics."""
+        node in it the probe binds as the cast source (declared, NOT deployed —
+        the SmTester idiom). Readiness is checked by polling the gate's TIPC
+        binding (uniform across FCs)."""
         self._statem = HybridAutomata(
-            node=node, gate=gate, tester=tester, art=art, ready=ready)
+            node=node, gate=gate, tester=tester, art=art)
         self._statem.start(timeout=_seconds(within))
 
     @keyword("Stop Statem Stack")
@@ -795,80 +785,6 @@ class TheiaTestLibrary:
         return self.component_call(instance, method, **kwargs)
 
     # ──────────────────────────────────────────────────────────────────
-    # Live-probe keywords: bind ANY live node from the workspace .art and
-    # cast/call it over TIPC — the artheia.probe surface, the same one
-    # `theia cast`/`call` use. This is the "never test over raw TIPC —
-    # always via the probe" path for a node that has no bespoke component.
-    # ──────────────────────────────────────────────────────────────────
-
-    def _ensure_probe(self):
-        """Lazily create the scratch sender probe + resolve the workspace
-        proto dir. Returns (workspace_path, proto_dir)."""
-        import os
-        from pathlib import Path
-        ws = Path(os.environ.get("RF_THEIA_WORKSPACE") or os.getcwd()).resolve()
-        return ws, ws / "proto"
-
-    @keyword("Probe Node")
-    def probe_node(self, node: str) -> str:
-        """Bind a live node by NAME (resolved from the workspace .art) and
-        return a handle for `Cast` / `Call`.
-
-        Finds the .art under ``system/`` that DEFINES the node (carries its
-        TIPC address), builds an :class:`ArtheiaContext`, and starts a
-        scratch external sender probe — exactly what ``theia cast``/``call``
-        do. The returned handle is just the node name; state is kept on the
-        library so the probe is reused across casts/calls.
-        """
-        import os
-        from artheia.gen_server.probe import ArtheiaContext
-        ws, proto_dir = self._ensure_probe()
-        # Find an .art that resolves <node>: system.art first (inline nodes),
-        # then every component.art / package.art under system/.
-        candidates = [ws / "system" / "system.art"]
-        candidates += sorted(ws.glob("system/**/component.art"))
-        candidates += sorted(ws.glob("system/**/package.art"))
-        ctx = None
-        for art in candidates:
-            if not art.exists():
-                continue
-            try:
-                c = ArtheiaContext(str(art), proto_root=str(proto_dir))
-                c.ref(node)                    # raises if this .art lacks <node>
-                ctx = c
-                break
-            except Exception:                  # noqa: BLE001
-                continue
-        if ctx is None:
-            raise AssertionError(
-                f"Probe Node: no .art under {ws}/system defines node '{node}'")
-        if self._probe is None:
-            self._probe_ctx = ctx
-            self._probe = ctx.probe_external(
-                0x800100FE, (os.getpid() & 0x3FFF) + 0x100,
-                name="rf_theia_probe").start()
-        self._probes[node] = (ctx, node)
-        return node
-
-    @keyword("Cast")
-    def cast(self, handle: str, msg: str, **fields: Any) -> None:
-        """Fire-and-forget a message to a probed node (drives handle_cast).
-        `handle` is what `Probe Node` returned; fields are the message's
-        `.art` fields (Robot passes strings; the codec coerces)."""
-        ctx, node = self._probes[handle]
-        self._probe.cast(ctx.ref(node), msg, **_coerce(fields))
-
-    @keyword("Call")
-    def call(self, handle: str, op: str, timeout: str = "2s", **fields: Any) -> Any:
-        """Request/reply to a probed node (drives handle_call) — returns the
-        reply as a dict. `timeout` accepts a Robot time string (e.g. 2s)."""
-        from robot.utils import timestr_to_secs
-        ctx, node = self._probes[handle]
-        return self._probe.call(
-            ctx.ref(node), op, timeout=timestr_to_secs(timeout),
-            **_coerce(fields))
-
-    # ──────────────────────────────────────────────────────────────────
     # Pair-5 keywords: topology graph.
     # ──────────────────────────────────────────────────────────────────
 
@@ -998,17 +914,6 @@ class TheiaTestLibrary:
     @keyword("Set Signal")
     def set_signal(self, name: str, value: float) -> None:
         self.signals.set(name, float(value))
-
-    @keyword("Apply Ramp")
-    def apply_ramp(
-        self, signal_name: str, start: float, end: float, duration: str
-    ) -> None:
-        self.engine.add_stimulus(
-            RampStimulus(
-                self.signals, signal_name,
-                float(start), float(end), _seconds(duration),
-            )
-        )
 
     @keyword("Run Time Engine")
     def run_time_engine(self, initial: str = "", timeout: str = "60s") -> None:

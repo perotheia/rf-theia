@@ -5,11 +5,6 @@ The library is **routing only**. All semantics live in
 to a runtime call; this keeps the library readable as a catalogue and
 lets the runtime evolve without touching keyword definitions.
 
-Phase-1 keywords (``T Sup *``, ``T Sig *``) remain importable for
-backward compatibility but are no longer auto-exposed as Robot
-keywords — they're plain methods now, used internally by adapters
-that the role-named keywords drive.
-
 Keyword catalogue (Pair 1 — hybrid automata):
 
   - ``Load Rig``           — bind a typed Rig context to the suite
@@ -291,6 +286,19 @@ class TheiaTestLibrary:
         self._flow_engine.start(flow_cls, **params)
         logger.info("Start State Machine: %s started with params=%r",
                     flow_name, params)
+
+    @keyword("Stop State Machine")
+    def stop_state_machine(self, flow_name: str) -> None:
+        """Stop a flow that ``Start State Machine`` started. It reacts to no
+        further event, and the same flow can be started again. Fails when no
+        flow of that name was started.
+        """
+        self._require_runtime()
+        assert self._flow_engine is not None
+        if self._flow_engine.get(flow_name) is None:
+            raise KeyError(f"Stop State Machine: {flow_name!r} was not started")
+        self._flow_engine.stop(flow_name)
+        logger.info("Stop State Machine: %s stopped", flow_name)
 
     @keyword("Emit Event")
     def emit_event(self, event_name: str, **payload: Any) -> None:
